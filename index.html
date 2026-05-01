@@ -1127,7 +1127,7 @@
 // ============================================================
 let firebaseApp = null;
 let firebaseDB = null;
-let fbRef = null; // root reference
+let fbRef = null;
 
 const FB_CONFIG_KEY = 'exambrowser_firebase_config';
 
@@ -1137,20 +1137,23 @@ function getSavedFirebaseConfig() {
 
 function saveFirebaseConfig(cfg) {
   localStorage.setItem(FB_CONFIG_KEY, JSON.stringify(cfg));
+  // Juga simpan ke Firebase supaya device lain bisa baca
+  if (fbRef) fbRef.child('_config').set(cfg);
 }
 
-async function initFirebase(config) {
+// Konversi object Firebase → array (Firebase menyimpan array sebagai object {0:{...}, 1:{...}})
+function toArray(val) {
+  if (!val) return [];
+  if (Array.isArray(val)) return val.filter(Boolean);
+  return Object.values(val).filter(Boolean);
+}
+
+async function initFirebaseWithConfig(config) {
   try {
-    // Delete existing app if any
     try { firebase.app().delete(); } catch(e) {}
     firebaseApp = firebase.initializeApp(config);
     firebaseDB = firebase.database();
     fbRef = firebaseDB.ref('exambrowser');
-    // Test connection with timeout
-    await Promise.race([
-      fbRef.child('_ping').set({ t: Date.now() }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000))
-    ]);
     return true;
   } catch(e) {
     console.error('Firebase init error:', e);
@@ -1158,12 +1161,23 @@ async function initFirebase(config) {
   }
 }
 
+// Coba ambil config dari Firebase pakai databaseURL langsung (tanpa auth)
+async function fetchConfigFromFirebase(databaseURL) {
+  try {
+    const url = databaseURL.replace(/\/$/, '') + '/exambrowser/_config.json';
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data;
+  } catch(e) { return null; }
+}
+
 async function testAndSaveFirebase() {
   const status = document.getElementById('setup-status');
   const config = {
     apiKey: document.getElementById('fb-apiKey').value.trim(),
     authDomain: document.getElementById('fb-authDomain').value.trim(),
-    databaseURL: document.getElementById('fb-databaseURL').value.trim(),
+    databaseURL: document.getElementById('fb-databaseURL').value.trim().replace(/\/$/, ''),
     projectId: document.getElementById('fb-projectId').value.trim(),
     appId: document.getElementById('fb-appId').value.trim(),
   };
@@ -1172,21 +1186,22 @@ async function testAndSaveFirebase() {
     status.textContent = '❌ Database URL wajib diisi.';
     return;
   }
-  // Clean up databaseURL — remove trailing slash
-  config.databaseURL = config.databaseURL.replace(/\/$/, '');
   status.className = 'setup-status testing';
   status.textContent = '⏳ Mencoba menghubungkan ke Firebase...';
   try {
-    // Delete existing app if any
     try { firebase.app().delete(); } catch(e) {}
     firebaseApp = firebase.initializeApp(config);
     firebaseDB = firebase.database();
     fbRef = firebaseDB.ref('exambrowser');
     await Promise.race([
       fbRef.child('_ping').set({ t: Date.now() }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Koneksi timeout (8 detik). Periksa Database URL.')), 8000))
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout 8 detik. Periksa Database URL.')), 8000))
     ]);
+    // Simpan config ke localStorage DAN ke Firebase
     saveFirebaseConfig(config);
+    await fbRef.child('_config').set(config);
+    // Simpan databaseURL ke window supaya boot() bisa akses tanpa localStorage
+    window._FIREBASE_DB_URL = config.databaseURL;
     status.className = 'setup-status ok';
     status.textContent = '✅ Berhasil terhubung! Mengalihkan...';
     setTimeout(() => {
@@ -1198,25 +1213,20 @@ async function testAndSaveFirebase() {
     }, 800);
   } catch(e) {
     status.className = 'setup-status err';
-    status.textContent = '❌ Gagal: ' + (e.message || e.code || 'Unknown error') + ' — Pastikan Database URL benar dan Rules sudah diset ke true.';
+    status.textContent = '❌ Gagal: ' + (e.message || e.code || 'Unknown error');
     console.error('Firebase setup error:', e);
     try { firebase.app().delete(); } catch(_) {}
   }
 }
 
 // ============================================================
-// DATA STORE (in-memory, synced with Firebase)
+// DATA STORE
 // ============================================================
 const DB = {
   school: { name:'ExamBrowser', addr:'Sistem Ujian Digital Aman', phone:'', website:'', logo:'🛡️', color:'#1a56db' },
   users: [{ id:1, name:'Administrator', username:'admin', password:'admin123', role:'admin' }],
-  teachers: [],
-  classes: [],
-  subjects: [],
-  students: [],
-  exams: [],
-  sessions: [],
-  violations: [],
+  teachers: [], classes: [], subjects: [], students: [],
+  exams: [], sessions: [], violations: [],
   settings: { violationLimit: 2 }
 };
 
@@ -1229,23 +1239,19 @@ let examTimeLeft = 0;
 let isViolationShowing = false;
 let _firebaseListeners = [];
 
-// Load all data from Firebase once
+// Load semua data dari Firebase
 function loadFromFirebase(callback) {
-  showLoadingText('Memuat data dari Firebase...');
+  showLoadingText('Memuat data...');
   fbRef.once('value').then(snap => {
-    const data = snap.val();
-    if (data) {
-      if (data.school) Object.assign(DB.school, data.school);
-      if (data.users && data.users.length) DB.users = data.users;
-      if (data.teachers) DB.teachers = data.teachers;
-      if (data.classes) DB.classes = data.classes;
-      if (data.subjects) DB.subjects = data.subjects;
-      if (data.students) DB.students = data.students;
-      if (data.exams) DB.exams = data.exams;
-      if (data.settings) Object.assign(DB.settings, data.settings);
-      // sessions & violations streamed separately
-    }
-    // Setup realtime listeners for sessions & violations
+    const data = snap.val() || {};
+    if (data.school) Object.assign(DB.school, data.school);
+    if (data.users) { const u = toArray(data.users); if (u.length) DB.users = u; }
+    DB.teachers = toArray(data.teachers);
+    DB.classes   = toArray(data.classes);
+    DB.subjects  = toArray(data.subjects);
+    DB.students  = toArray(data.students);
+    DB.exams     = toArray(data.exams);
+    if (data.settings) Object.assign(DB.settings, data.settings);
     setupRealtimeListeners();
     if (callback) callback();
   }).catch(e => {
@@ -1255,77 +1261,61 @@ function loadFromFirebase(callback) {
   });
 }
 
-// Realtime listeners for live data (sessions, violations)
+// Realtime listeners untuk sessions & violations
 function setupRealtimeListeners() {
-  // Remove old listeners
   _firebaseListeners.forEach(off => off());
   _firebaseListeners = [];
 
   const sessRef = fbRef.child('sessions');
-  const vioRef = fbRef.child('violations');
+  const vioRef  = fbRef.child('violations');
 
-  const sessOff = sessRef.on('value', snap => {
-    const val = snap.val();
-    DB.sessions = val ? Object.values(val) : [];
-    // Refresh UI if on admin
+  sessRef.on('value', snap => {
+    DB.sessions = toArray(snap.val());
     if (document.getElementById('page-admin')?.classList.contains('active')) {
-      const ds = document.getElementById('section-sessions');
-      if (ds?.classList.contains('active')) renderSessions();
-      const db = document.getElementById('section-dashboard');
-      if (db?.classList.contains('active')) renderDashboard();
+      if (document.getElementById('section-sessions')?.classList.contains('active')) renderSessions();
+      if (document.getElementById('section-dashboard')?.classList.contains('active')) renderDashboard();
     }
   });
 
-  const vioOff = vioRef.on('value', snap => {
-    const val = snap.val();
-    DB.violations = val ? Object.values(val) : [];
+  vioRef.on('value', snap => {
+    DB.violations = toArray(snap.val());
+    const cnt = DB.violations.filter(v => new Date(v.time).toDateString() === new Date().toDateString()).length;
+    const badge = document.getElementById('notif-badge');
+    const tbCnt = document.getElementById('topbar-notif-count');
+    if (badge) { badge.textContent = cnt; badge.className = cnt ? 'nav-badge has' : 'nav-badge'; }
+    if (tbCnt) { tbCnt.textContent = cnt ? cnt + ' ⚠️' : ''; }
     if (document.getElementById('page-admin')?.classList.contains('active')) {
-      const cnt = DB.violations.filter(v => new Date(v.time).toDateString() === new Date().toDateString()).length;
-      const badge = document.getElementById('notif-badge');
-      const tbCnt = document.getElementById('topbar-notif-count');
-      if (badge) { badge.textContent = cnt; badge.className = cnt ? 'nav-badge has' : 'nav-badge'; }
-      if (tbCnt) { tbCnt.textContent = cnt ? cnt + ' ⚠️' : ''; }
-      const vs = document.getElementById('section-violations');
-      if (vs?.classList.contains('active')) renderViolations();
-      const db = document.getElementById('section-dashboard');
-      if (db?.classList.contains('active')) renderDashboard();
+      if (document.getElementById('section-violations')?.classList.contains('active')) renderViolations();
+      if (document.getElementById('section-dashboard')?.classList.contains('active')) renderDashboard();
     }
   });
 
-  _firebaseListeners.push(() => sessRef.off('value', sessOff));
-  _firebaseListeners.push(() => vioRef.off('value', vioOff));
+  _firebaseListeners.push(() => sessRef.off());
+  _firebaseListeners.push(() => vioRef.off());
 }
 
-// Save full DB to Firebase (except sessions/violations which are handled separately)
+// Simpan data utama ke Firebase
 async function saveDB() {
   if (!fbRef) return;
-  const toSave = {
-    school: DB.school,
-    users: DB.users,
-    teachers: DB.teachers,
-    classes: DB.classes,
-    subjects: DB.subjects,
-    students: DB.students,
-    exams: DB.exams,
-    settings: DB.settings,
-  };
-  try { await fbRef.update(toSave); }
-  catch(e) { console.error('saveDB error:', e); showToast('⚠️ Gagal menyimpan ke Firebase. Periksa koneksi.'); }
+  try {
+    await fbRef.update({
+      school: DB.school, users: DB.users, teachers: DB.teachers,
+      classes: DB.classes, subjects: DB.subjects, students: DB.students,
+      exams: DB.exams, settings: DB.settings,
+    });
+  } catch(e) { showToast('⚠️ Gagal menyimpan. Periksa koneksi.'); }
 }
 
-// Save a session to Firebase
 async function saveSession(session) {
   if (!fbRef) return;
   await fbRef.child('sessions').child(String(session.id)).set(session);
 }
 
-// Save a violation to Firebase
 async function saveViolation(vlog) {
   if (!fbRef) return;
   await fbRef.child('violations').child(String(vlog.id)).set(vlog);
 }
 
-// Update session field
 async function updateSession(id, fields) {
   if (!fbRef) return;
   await fbRef.child('sessions').child(String(id)).update(fields);
@@ -1336,13 +1326,12 @@ async function updateSession(id, fields) {
 // ============================================================
 function showLoading(text, sub) {
   const ol = document.getElementById('loading-overlay');
-  if (ol) {
-    ol.style.display = 'flex';
-    const lt = ol.querySelector('.loading-text');
-    const ls = document.getElementById('loading-sub');
-    if (lt && text) lt.textContent = text;
-    if (ls && sub) ls.textContent = sub;
-  }
+  if (!ol) return;
+  ol.style.display = 'flex';
+  const lt = ol.querySelector('.loading-text');
+  const ls = document.getElementById('loading-sub');
+  if (lt && text) lt.textContent = text;
+  if (ls && sub) ls.textContent = sub;
 }
 function showLoadingText(sub) {
   const ls = document.getElementById('loading-sub');
@@ -1352,6 +1341,51 @@ function hideLoading() {
   const ol = document.getElementById('loading-overlay');
   if (ol) ol.style.display = 'none';
 }
+
+// ============================================================
+// INIT — Boot otomatis, siswa tidak perlu setup
+// ============================================================
+async function boot() {
+  showLoading('ExamBrowser', 'Memulai sistem...');
+
+  // Langkah 1: cek apakah ada config di localStorage (admin/device yang sudah pernah setup)
+  let config = getSavedFirebaseConfig();
+
+  // Langkah 2: kalau tidak ada, coba ambil dari Firebase pakai hardcoded databaseURL
+  // Admin perlu setup sekali, lalu config disimpan di Firebase untuk semua device
+  if (!config) {
+    // Cek apakah ada HARDCODED_DB_URL di file (diset saat admin pertama kali setup)
+    const hardcodedURL = window._FIREBASE_DB_URL || null;
+    if (hardcodedURL) {
+      showLoadingText('Mengambil konfigurasi...');
+      config = await fetchConfigFromFirebase(hardcodedURL);
+      if (config) saveFirebaseConfig(config);
+    }
+  }
+
+  if (!config) {
+    hideLoading();
+    showPage('firebase-setup');
+    return;
+  }
+
+  showLoadingText('Menghubungkan ke Firebase...');
+  const ok = await initFirebaseWithConfig(config);
+  if (!ok) {
+    hideLoading();
+    showPage('firebase-setup');
+    return;
+  }
+
+  loadFromFirebase(() => {
+    applySchoolBranding();
+    hideLoading();
+    const params = new URLSearchParams(window.location.search);
+    showPage(params.get('admin') !== null ? 'login' : 'student-login');
+  });
+}
+
+boot();
 
 // ============================================================
 // ROUTING / PAGES
